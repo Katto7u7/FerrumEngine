@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "crates/ferrum-core",
+    "crates/ferrum-kernels-cpu",
+    "crates/ferrum-tensor",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["FerrumLLM contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

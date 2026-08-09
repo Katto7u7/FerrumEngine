@@ -1,0 +1,78 @@
+Plan Por Fases
+Base Del Proyecto
+Crear workspace Cargo modular.
+Definir crates iniciales: core, tensor, kernels-cpu, model, tokenizer, generation, cli.
+Configurar cargo fmt, clippy, tests y CI.
+Salida: repo compila y cargo test pasa.
+
+Tensor CPU F32
+Implementar Tensor, Shape, Strides, layouts, vistas y storage CPU.
+Crear kernels escalares: suma, mul, matmul, softmax, RMSNorm.
+Añadir pruebas contra referencias simples.
+Salida: operaciones numéricas correctas dentro de tolerancia.
+
+Modelo Transformer Mínimo
+Definir formato interno simple para un modelo diminuto.
+Implementar embedding, atención causal, MLP, LM head y forward pass F32.
+Crear fixture pequeño reproducible.
+Salida: logits comparables con una referencia Python.
+
+Generación Básica
+Implementar tokenización mínima, greedy decode y CLI.
+Ejecutar inferencia end-to-end en CPU, batch 1.
+Salida: ferrum-cli run --model ... --prompt ... genera texto determinista.
+
+Llama Completo En CPU
+Añadir RMSNorm, RoPE, SwiGLU, GQA y múltiples capas.
+Comparar tensores intermedios capa por capa.
+Salida: generación greedy equivalente a una referencia.
+
+KV Cache
+Implementar cache contigua por capa y sesión.
+Separar prefill y decode.
+Medir mejora frente a recalcular todo el contexto.
+Salida: mismos logits con decode incremental más eficiente.
+
+Tokenizer Y Sampling Real
+Integrar tokenizer compatible.
+Añadir temperature, top-k, top-p, penalizaciones y stop sequences.
+Salida: generación configurable y reproducible con seed.
+
+Formato GGUF / Carga Real
+Implementar parser GGUF inicial con validación estricta.
+Separar ModelFileReader de ModelDescriptor.
+Añadir ferrum inspect.
+Salida: carga e inspección de modelos reales compatibles.
+
+Cuantización CPU
+Implementar Q8 primero, luego Q4.
+Añadir cuantizador, desquantizador y kernels directos.
+Comparar memoria, velocidad y error numérico.
+Salida: inferencia sin desquantizar el modelo completo.
+
+Optimización CPU
+Añadir multihilo, tiling y dispatcher.
+Implementar rutas SIMD AVX2/FMA y fallback escalar.
+Salida: mejora medible sin romper equivalencia numérica.
+
+Servidor HTTPCrear capa ferrum-server con Axum/Tokio aislada del runtime.
+Añadir endpoint no streaming, streaming SSE, health y métricas.
+Salida: modelo cargado una sola vez y accesible vía HTTP.
+
+Scheduler Y ConcurrenciaImplementar sesiones, cola limitada, cancelación y admission control.
+Añadir continuous batching.
+Salida: múltiples solicitudes concurrentes con KV cache aislada.
+
+KV Cache PaginadaCrear allocator por bloques, page table y liberación parcial.
+Medir fragmentación y presión de memoria.
+Salida: mejor uso de memoria con secuencias variables.
+
+Backend CUDAAñadir abstracción de backend GPU.
+Implementar memoria, transfers, kernels básicos y modelo residente.
+Salida: resultados equivalentes y aceleración demostrable.
+
+Kernels GPU CuantizadosImplementar Q8/Q4 en GPU, kernels fusionados y mixed precision.
+Salida: inferencia cuantizada end-to-end en GPU.
+
+Endurecimiento ProductivoAñadir límites, auth opcional, timeouts, fuzzing, Docker, runbooks y benchmarks prolongados.
+Salida: servicio reproducible, observable y desplegable.

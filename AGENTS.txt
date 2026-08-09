@@ -1,0 +1,2870 @@
+# Especificación técnica para un motor de inferencia de LLMs en Rust
+
+## 1. Nombre provisional
+
+**FerrumLLM Engine**
+
+Motor de inferencia de modelos de lenguaje escrito en Rust, diseñado para ejecutar modelos Transformer localmente, con bajo consumo de memoria, cuantización de pesos, ejecución en CPU y GPU, generación concurrente y exposición mediante una API HTTP.
+
+El nombre es provisional. La arquitectura deberá permitir cambiarlo sin afectar nombres internos de protocolos, formatos o componentes.
+
+---
+
+# 2. Visión del proyecto
+
+FerrumLLM será un runtime de inferencia especializado en modelos de lenguaje autoregresivos.
+
+Su propósito será:
+
+* cargar modelos desde disco;
+* interpretar su arquitectura;
+* leer y administrar sus tensores;
+* ejecutar las operaciones matemáticas del modelo;
+* cuantizar y desquantizar pesos;
+* generar tokens de manera autoregresiva;
+* mantener una KV cache por sesión;
+* aprovechar instrucciones SIMD en CPU;
+* ejecutar kernels especializados en GPU;
+* procesar varias solicitudes concurrentes;
+* exponer una API compatible, cuando sea conveniente, con el esquema de OpenAI;
+* funcionar con la menor cantidad práctica de memoria, CPU, VRAM y copias de datos.
+
+El proyecto debe construirse progresivamente. La primera versión funcional no intentará soportar todos los modelos, todas las cuantizaciones ni todas las plataformas.
+
+La meta inicial será más precisa:
+
+> Cargar un modelo Transformer causal pequeño, ejecutar inferencia determinista en CPU, generar texto correctamente y validar sus resultados contra una implementación de referencia.
+
+Posteriormente se agregarán cuantización, SIMD, GPU, concurrencia y compatibilidad con modelos más grandes.
+
+---
+
+# 3. Qué es y qué no es el proyecto
+
+## 3.1 Qué será
+
+FerrumLLM será:
+
+* un runtime de inferencia;
+* una biblioteca de tensores orientada a LLMs;
+* un cargador de modelos;
+* un motor de ejecución;
+* una implementación de arquitecturas Transformer;
+* un sistema de cuantización;
+* un scheduler para múltiples solicitudes;
+* un servidor de inferencia;
+* una plataforma extensible mediante backends.
+
+## 3.2 Qué no será inicialmente
+
+La primera etapa no incluirá:
+
+* entrenamiento de modelos;
+* backpropagation;
+* optimizadores como Adam;
+* entrenamiento distribuido;
+* fine-tuning;
+* LoRA;
+* modelos multimodales;
+* generación de imágenes;
+* mezcla de expertos distribuida;
+* compatibilidad universal con cualquier arquitectura;
+* soporte inmediato para todos los tipos de GGUF;
+* rendimiento equivalente a llama.cpp desde la primera versión.
+
+El entrenamiento y la inferencia tienen necesidades distintas. Este proyecto priorizará inferencia: lectura eficiente, ejecución del forward pass, uso limitado de memoria y baja latencia.
+
+---
+
+# 4. Principios de diseño
+
+## 4.1 Corrección antes que rendimiento
+
+Toda operación deberá tener primero una implementación escalar, sencilla y verificable.
+
+El orden será:
+
+1. implementación de referencia;
+2. pruebas de precisión;
+3. perfilado;
+4. paralelización;
+5. SIMD;
+6. kernels especializados;
+7. GPU.
+
+Nunca se sustituirá una implementación correcta por una optimizada sin conservar pruebas comparativas.
+
+## 4.2 Arquitectura modular
+
+El cargador de modelos, los tensores, los kernels, la arquitectura Transformer y el servidor deberán estar desacoplados.
+
+El runtime no debe depender directamente de Axum, CUDA o GGUF en sus capas centrales.
+
+## 4.3 Cero copias innecesarias
+
+Se evitarán:
+
+* conversiones repetidas;
+* clonación de tensores;
+* transposiciones físicas innecesarias;
+* desquantización completa de modelos;
+* carga duplicada de pesos;
+* buffers temporales creados por token.
+
+## 4.4 Backends sustituibles
+
+Cada operación deberá poder ejecutarse mediante diferentes implementaciones:
+
+* CPU escalar;
+* CPU multihilo;
+* CPU SIMD;
+* CUDA;
+* eventualmente Vulkan, Metal o WebGPU.
+
+## 4.5 Compatibilidad progresiva
+
+Primero se soportará una única arquitectura bien definida, preferentemente una arquitectura tipo Llama:
+
+* decoder-only;
+* RMSNorm;
+* atención causal;
+* RoPE;
+* SwiGLU;
+* Grouped Query Attention cuando sea necesario;
+* salida mediante language-modeling head.
+
+Después se añadirán arquitecturas adicionales.
+
+## 4.6 Observabilidad integrada
+
+El motor deberá medir desde el inicio:
+
+* tiempo de carga;
+* memoria utilizada;
+* tiempo de prefill;
+* tiempo de decode;
+* tokens por segundo;
+* latencia al primer token;
+* longitud de cola;
+* sesiones activas;
+* uso de KV cache;
+* errores de asignación;
+* fallos de kernels.
+
+---
+
+# 5. Arquitectura general
+
+```text
+                         ┌─────────────────────────────┐
+                         │       Cliente externo       │
+                         │ CLI / Web / SDK / Backend   │
+                         └──────────────┬──────────────┘
+                                        │
+                                        ▼
+                         ┌─────────────────────────────┐
+                         │        Servidor HTTP        │
+                         │ API / SSE / validaciones    │
+                         └──────────────┬──────────────┘
+                                        │
+                                        ▼
+                         ┌─────────────────────────────┐
+                         │          Scheduler          │
+                         │ colas / lotes / sesiones    │
+                         └──────────────┬──────────────┘
+                                        │
+                                        ▼
+                         ┌─────────────────────────────┐
+                         │      Motor de generación    │
+                         │ prefill / decode / sampling │
+                         └──────────────┬──────────────┘
+                                        │
+                                        ▼
+                  ┌───────────────────────────────────────────┐
+                  │          Implementación Transformer       │
+                  │ embeddings / atención / MLP / LM head    │
+                  └─────────────────────┬─────────────────────┘
+                                        │
+                                        ▼
+                  ┌───────────────────────────────────────────┐
+                  │       Runtime de tensores y operaciones    │
+                  │ matmul / norm / softmax / RoPE / views    │
+                  └─────────────────────┬─────────────────────┘
+                                        │
+                   ┌────────────────────┼────────────────────┐
+                   ▼                    ▼                    ▼
+          ┌────────────────┐   ┌────────────────┐   ┌────────────────┐
+          │ Backend CPU    │   │ Backend CUDA   │   │ Backend futuro │
+          │ escalar/SIMD   │   │ kernels GPU    │   │ Vulkan/Metal   │
+          └────────────────┘   └────────────────┘   └────────────────┘
+
+                  ┌───────────────────────────────────────────┐
+                  │      Cargador y formato de modelos        │
+                  │ GGUF propio / metadatos / pesos / mmap    │
+                  └───────────────────────────────────────────┘
+```
+
+---
+
+# 6. Organización del repositorio
+
+El proyecto debe utilizar un workspace de Cargo.
+
+```text
+ferrum-llm/
+├── Cargo.toml
+├── Cargo.lock
+├── rust-toolchain.toml
+├── LICENSE
+├── README.md
+├── docs/
+│   ├── architecture.md
+│   ├── tensor-layout.md
+│   ├── model-format.md
+│   ├── quantization.md
+│   ├── transformer.md
+│   ├── scheduler.md
+│   └── benchmarking.md
+├── crates/
+│   ├── ferrum-core/
+│   ├── ferrum-format/
+│   ├── ferrum-tensor/
+│   ├── ferrum-quant/
+│   ├── ferrum-kernels-cpu/
+│   ├── ferrum-kernels-cuda/
+│   ├── ferrum-model/
+│   ├── ferrum-tokenizer/
+│   ├── ferrum-generation/
+│   ├── ferrum-scheduler/
+│   ├── ferrum-server/
+│   ├── ferrum-cli/
+│   └── ferrum-bench/
+├── kernels/
+│   └── cuda/
+├── tests/
+│   ├── fixtures/
+│   ├── integration/
+│   └── compatibility/
+├── examples/
+└── tools/
+    ├── convert/
+    ├── quantize/
+    ├── inspect/
+    └── compare/
+```
+
+## Responsabilidad de cada crate
+
+### `ferrum-core`
+
+Contendrá:
+
+* tipos fundamentales;
+* errores comunes;
+* configuración;
+* identificadores;
+* abstracciones de dispositivos;
+* tipos numéricos;
+* utilidades de alineación;
+* límites de seguridad;
+* telemetría interna.
+
+### `ferrum-format`
+
+Contendrá:
+
+* lector del formato del modelo;
+* escritura de modelos;
+* metadatos;
+* tabla de tensores;
+* validación de offsets;
+* memory mapping;
+* inspección de archivos;
+* versiones del formato.
+
+### `ferrum-tensor`
+
+Contendrá:
+
+* representación de tensores;
+* shapes;
+* strides;
+* layouts;
+* vistas;
+* almacenamiento;
+* dispositivos;
+* operaciones de alto nivel;
+* sistema de despacho hacia backends.
+
+### `ferrum-quant`
+
+Contendrá:
+
+* algoritmos de cuantización;
+* desquantización;
+* formatos por bloques;
+* estadísticas;
+* calibración;
+* medición del error;
+* conversión de modelos.
+
+### `ferrum-kernels-cpu`
+
+Contendrá:
+
+* kernels escalares;
+* kernels multihilo;
+* kernels AVX2;
+* kernels AVX-512;
+* kernels ARM NEON;
+* detección dinámica de capacidades;
+* benchmarks específicos.
+
+Rust expone intrínsecos dependientes de arquitectura mediante `std::arch` y `core::arch`, lo que permite implementar rutas SIMD específicas para x86-64 y otras arquitecturas.
+
+### `ferrum-kernels-cuda`
+
+Contendrá:
+
+* manejo del contexto CUDA;
+* asignación de memoria;
+* streams;
+* eventos;
+* carga de módulos;
+* kernels CUDA;
+* kernels PTX;
+* operaciones fusionadas;
+* comunicación host-dispositivo.
+
+CUDA utiliza un modelo de ejecución paralela basado en kernels, grids, bloques y threads; su documentación oficial debe considerarse la referencia para el diseño del backend GPU.
+
+### `ferrum-model`
+
+Contendrá:
+
+* definición de arquitecturas;
+* carga lógica de pesos;
+* modelo Llama;
+* capas Transformer;
+* atención;
+* MLP;
+* embeddings;
+* normalización;
+* RoPE;
+* forward pass.
+
+### `ferrum-tokenizer`
+
+Contendrá:
+
+* vocabulario;
+* tokenización;
+* decodificación;
+* Byte Pair Encoding;
+* SentencePiece cuando se implemente;
+* tokens especiales;
+* plantillas de chat;
+* streaming de texto.
+
+### `ferrum-generation`
+
+Contendrá:
+
+* prefill;
+* decode;
+* logits processors;
+* sampling;
+* control de secuencias;
+* criterios de parada;
+* penalizaciones;
+* estados de generación.
+
+### `ferrum-scheduler`
+
+Contendrá:
+
+* cola de solicitudes;
+* sesiones;
+* batching;
+* continuous batching;
+* límites de recursos;
+* cancelación;
+* prioridades;
+* administración de KV cache.
+
+### `ferrum-server`
+
+Contendrá:
+
+* HTTP;
+* endpoints;
+* JSON;
+* Server-Sent Events;
+* autenticación;
+* límites;
+* métricas;
+* health checks;
+* compatibilidad OpenAI.
+
+### `ferrum-cli`
+
+Contendrá:
+
+* ejecución interactiva;
+* inspección de modelos;
+* benchmark;
+* conversión;
+* cuantización;
+* diagnóstico.
+
+---
+
+# 7. Paso 1: formato de modelos
+
+## 7.1 Objetivo
+
+Definir cómo se almacenarán:
+
+* metadatos del modelo;
+* configuración de la arquitectura;
+* vocabulario;
+* tokenizer;
+* tensores;
+* tipos de datos;
+* cuantizaciones;
+* offsets;
+* alineaciones;
+* versiones.
+
+GGUF puede utilizarse como primera referencia o incluso como formato inicial de entrada. GGUF está diseñado como un formato binario para almacenar modelos de inferencia, facilitar su lectura y permitir carga eficiente.
+
+Sin embargo, el motor deberá separar la representación del formato físico. El runtime no debe depender internamente de que el modelo provenga de GGUF.
+
+## 7.2 Estrategia recomendada
+
+Implementar dos capas:
+
+```text
+Archivo GGUF o Ferrum Model Format
+                ↓
+ModelFileReader
+                ↓
+ModelDescriptor independiente del formato
+                ↓
+ModelLoader
+                ↓
+Modelo ejecutable
+```
+
+## 7.3 Estructuras principales
+
+```rust
+pub struct ModelDescriptor {
+    pub format_version: u32,
+    pub architecture: Architecture,
+    pub metadata: ModelMetadata,
+    pub tokenizer: TokenizerDescriptor,
+    pub tensors: Vec<TensorDescriptor>,
+}
+
+pub enum Architecture {
+    Llama,
+    Qwen2,
+    Mistral,
+    Custom(String),
+}
+
+pub struct ModelMetadata {
+    pub name: String,
+    pub context_length: usize,
+    pub embedding_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_kv_heads: usize,
+    pub vocab_size: usize,
+    pub rope_theta: f32,
+    pub rms_norm_epsilon: f32,
+}
+```
+
+## 7.4 Descriptor de tensor
+
+```rust
+pub struct TensorDescriptor {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+    pub quantization: Option<QuantizationType>,
+    pub offset: u64,
+    pub byte_length: u64,
+    pub alignment: usize,
+}
+```
+
+## 7.5 Encabezado del archivo
+
+El archivo deberá tener:
+
+* magic number;
+* versión;
+* endianness;
+* número de metadatos;
+* número de tensores;
+* offset de la tabla de metadatos;
+* offset de la tabla de tensores;
+* offset del bloque de datos;
+* checksum opcional.
+
+## 7.6 Requisitos
+
+El lector deberá:
+
+* rechazar versiones desconocidas;
+* comprobar el magic number;
+* detectar overflow en offsets;
+* comprobar que ningún tensor exceda el tamaño del archivo;
+* verificar dimensiones;
+* verificar alineación;
+* rechazar nombres duplicados;
+* soportar lectura little-endian;
+* evitar reservar memoria con tamaños suministrados sin validación;
+* poder listar metadatos sin cargar los pesos.
+
+## 7.7 Memory mapping
+
+Los pesos deberán poder mapearse desde disco con `mmap`.
+
+Esto permitirá:
+
+* carga rápida;
+* acceso bajo demanda;
+* compartir páginas de sólo lectura;
+* evitar una copia inicial completa;
+* reducir el pico de memoria durante la carga.
+
+El modelo deberá mantener vivo el mapping mientras existan tensores que referencien sus regiones.
+
+## 7.8 Criterio de aceptación
+
+El paso quedará concluido cuando:
+
+1. el motor pueda abrir un modelo;
+2. validar su estructura;
+3. mostrar todos sus metadatos;
+4. listar tensores, shapes, tipos y offsets;
+5. leer un tensor específico;
+6. detectar correctamente archivos truncados o corruptos;
+7. producir resultados idénticos entre carga normal y carga por `mmap`.
+
+---
+
+# 8. Paso 2: lectura y administración de pesos
+
+## 8.1 Objetivo
+
+Transformar la tabla de tensores del archivo en pesos utilizables por el modelo, sin duplicar memoria innecesariamente.
+
+## 8.2 Registro de tensores
+
+```rust
+pub struct TensorRegistry {
+    tensors: HashMap<String, TensorHandle>,
+}
+```
+
+El registro deberá permitir:
+
+```rust
+pub trait TensorResolver {
+    fn get(&self, name: &str) -> Result<TensorView>;
+    fn contains(&self, name: &str) -> bool;
+}
+```
+
+## 8.3 Nombres canónicos
+
+El modelo deberá definir nombres esperados:
+
+```text
+token_embd.weight
+blk.0.attn_q.weight
+blk.0.attn_k.weight
+blk.0.attn_v.weight
+blk.0.attn_output.weight
+blk.0.attn_norm.weight
+blk.0.ffn_gate.weight
+blk.0.ffn_up.weight
+blk.0.ffn_down.weight
+blk.0.ffn_norm.weight
+output_norm.weight
+output.weight
+```
+
+Se deberá crear una capa de mapeo para formatos que utilicen nombres diferentes.
+
+## 8.4 Carga perezosa
+
+El sistema deberá admitir:
+
+* carga completa;
+* carga perezosa;
+* carga por capas;
+* offloading parcial;
+* pesos compartidos;
+* tensor tying entre embeddings y salida.
+
+## 8.5 Validación semántica
+
+No basta con validar bytes. Debe comprobarse que:
+
+* las matrices Q, K y V tengan dimensiones compatibles;
+* el número de capas coincida con los metadatos;
+* los embeddings coincidan con el vocabulario;
+* la salida tenga el vocabulario esperado;
+* `hidden_size` sea divisible entre el número de heads;
+* el número de heads sea compatible con `num_kv_heads`;
+* cada cuantización acepte el tamaño del tensor.
+
+## 8.6 Criterio de aceptación
+
+* Carga completa de un modelo pequeño.
+* Resolución correcta de todos los pesos.
+* Reporte claro de pesos faltantes.
+* Detección de dimensiones incompatibles.
+* Sin copias completas al utilizar `mmap`.
+* Soporte para pesos compartidos.
+
+---
+
+# 9. Paso 3: sistema de tensores
+
+## 9.1 Objetivo
+
+Implementar una representación multidimensional segura y eficiente para los datos del modelo.
+
+## 9.2 Elementos fundamentales
+
+Un tensor deberá contener:
+
+* tipo de dato;
+* shape;
+* strides;
+* offset;
+* almacenamiento;
+* dispositivo;
+* layout;
+* mutabilidad;
+* alineación.
+
+```rust
+pub struct Tensor {
+    storage: Arc<Storage>,
+    dtype: DType,
+    shape: Shape,
+    strides: Strides,
+    offset_bytes: usize,
+    device: Device,
+}
+```
+
+## 9.3 Tipos numéricos iniciales
+
+```rust
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    I8,
+    U8,
+    I32,
+    Q8_0,
+    Q4_0,
+}
+```
+
+Primero deberán implementarse:
+
+1. `F32`;
+2. `F16`;
+3. `Q8_0`;
+4. `Q4_0`.
+
+## 9.4 Almacenamiento
+
+```rust
+pub enum Storage {
+    OwnedCpu(AlignedBuffer),
+    MappedCpu(MappedRegion),
+    Cuda(CudaAllocation),
+}
+```
+
+## 9.5 Shape y strides
+
+```rust
+pub struct Shape {
+    dims: SmallVec<[usize; 4]>,
+}
+
+pub struct Strides {
+    elements: SmallVec<[isize; 4]>,
+}
+```
+
+Los strides permitirán:
+
+* transpose como vista;
+* slicing;
+* reshape cuando sea contiguo;
+* broadcasting;
+* acceso sin reorganizar físicamente los datos.
+
+## 9.6 Operaciones de vista
+
+Deberán implementarse sin copia cuando sea posible:
+
+* `reshape`;
+* `view`;
+* `transpose`;
+* `permute`;
+* `narrow`;
+* `slice`;
+* `unsqueeze`;
+* `squeeze`;
+* `broadcast`;
+* `contiguous`.
+
+## 9.7 Seguridad
+
+Toda operación deberá comprobar:
+
+* rango;
+* overflow del producto de dimensiones;
+* compatibilidad de shapes;
+* alineación;
+* tamaño del backing storage;
+* dispositivo;
+* dtype.
+
+El acceso inseguro deberá concentrarse en módulos pequeños, revisables y cubiertos por pruebas.
+
+## 9.8 Arena de memoria
+
+Debe existir un sistema de memoria temporal reutilizable:
+
+```rust
+pub struct TensorArena {
+    cpu_pool: CpuMemoryPool,
+    gpu_pool: Option<GpuMemoryPool>,
+}
+```
+
+La arena se utilizará para activaciones temporales. Los pesos y la KV cache tendrán ciclos de vida diferentes.
+
+## 9.9 Criterio de aceptación
+
+* Crear tensores F32.
+* Cargar tensores desde bytes.
+* Indexar y validar shapes.
+* Crear vistas sin copia.
+* Transponer lógicamente.
+* Ejecutar operaciones elementales.
+* Confirmar ausencia de fugas.
+* Validar con Miri y sanitizers cuando sea posible.
+
+---
+
+# 10. Paso 4: operaciones matemáticas
+
+## 10.1 Operaciones mínimas
+
+El runtime requerirá:
+
+* suma;
+* resta;
+* multiplicación elemento a elemento;
+* división;
+* escalado;
+* producto punto;
+* multiplicación matriz-vector;
+* multiplicación matriz-matriz;
+* reducción;
+* máximo;
+* suma;
+* media;
+* softmax;
+* RMSNorm;
+* SiLU;
+* SwiGLU;
+* embedding lookup;
+* RoPE;
+* masking causal;
+* concatenación lógica;
+* conversión de tipos.
+
+## 10.2 Trait del backend
+
+```rust
+pub trait Backend: Send + Sync {
+    fn device(&self) -> Device;
+
+    fn matmul(
+        &self,
+        lhs: &Tensor,
+        rhs: &Tensor,
+        output: &mut Tensor,
+    ) -> Result<()>;
+
+    fn rms_norm(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        epsilon: f32,
+        output: &mut Tensor,
+    ) -> Result<()>;
+
+    fn softmax(
+        &self,
+        input: &Tensor,
+        axis: usize,
+        output: &mut Tensor,
+    ) -> Result<()>;
+
+    fn rope(
+        &self,
+        query: &mut Tensor,
+        key: &mut Tensor,
+        positions: &[usize],
+        config: &RopeConfig,
+    ) -> Result<()>;
+}
+```
+
+## 10.3 Multiplicación de matrices
+
+Será la operación más importante para el rendimiento.
+
+Debe haber diferentes rutas:
+
+```text
+F32 × F32
+F16 × F16
+Q8 × F32
+Q4 × F32
+Q4 × Q8
+```
+
+Las primeras implementaciones serán escalares. Después se introducirán:
+
+* blocking;
+* tiling;
+* packing;
+* vectorización;
+* paralelismo por filas;
+* paralelismo por bloques;
+* fusión con bias o activaciones;
+* kernels específicos para decode.
+
+## 10.4 Prefill frente a decode
+
+El motor debe distinguir dos patrones:
+
+### Prefill
+
+Procesa varios tokens simultáneamente.
+
+Sus operaciones se parecen más a multiplicaciones matriz-matriz.
+
+### Decode
+
+Procesa normalmente un token nuevo por secuencia.
+
+Sus operaciones se parecen más a multiplicaciones matriz-vector o matrices muy estrechas.
+
+No debe asumirse que el mismo kernel es óptimo para ambos casos.
+
+## 10.5 Estabilidad numérica
+
+Softmax deberá implementarse restando el máximo:
+
+```text
+softmax(xᵢ) = exp(xᵢ - max(x)) / Σ exp(xⱼ - max(x))
+```
+
+RMSNorm deberá acumular preferentemente en F32, incluso cuando las entradas estén en F16.
+
+## 10.6 Criterio de aceptación
+
+Cada operación deberá compararse contra una implementación de referencia con:
+
+* tolerancia absoluta;
+* tolerancia relativa;
+* diferentes shapes;
+* valores extremos;
+* tensores no contiguos;
+* tamaños no múltiplos del ancho SIMD.
+
+---
+
+# 11. Paso 5: cuantización y desquantización
+
+## 11.1 Objetivo
+
+Reducir el tamaño de los pesos y el ancho de banda de memoria, manteniendo una pérdida controlada de precisión.
+
+La cuantización disminuye la precisión de los pesos, reduce el tamaño del modelo y puede mejorar el rendimiento, aunque puede introducir degradación que debe medirse, por ejemplo, mediante perplejidad o divergencia entre distribuciones.
+
+## 11.2 Alcance inicial
+
+Implementar:
+
+1. `Q8_0`;
+2. `Q4_0`;
+3. posteriormente cuantizaciones por grupos o variantes K.
+
+## 11.3 Cuantización por bloques
+
+Los valores se dividirán en bloques.
+
+Ejemplo conceptual:
+
+```rust
+#[repr(C)]
+pub struct BlockQ8_0 {
+    pub scale: f16,
+    pub values: [i8; 32],
+}
+```
+
+Para Q4:
+
+```rust
+#[repr(C)]
+pub struct BlockQ4_0 {
+    pub scale: f16,
+    pub packed_values: [u8; 16],
+}
+```
+
+Cada byte de Q4 contendrá dos valores de cuatro bits.
+
+## 11.4 Proceso de cuantización
+
+Por cada bloque:
+
+1. calcular rango o máximo absoluto;
+2. determinar escala;
+3. normalizar;
+4. redondear;
+5. saturar;
+6. empaquetar;
+7. almacenar escala y datos.
+
+## 11.5 Desquantización
+
+Debe ser posible:
+
+* desquantizar un bloque;
+* desquantizar un rango;
+* desquantizar un tensor completo para diagnóstico;
+* consumir pesos cuantizados directamente en un kernel.
+
+La inferencia eficiente no deberá desquantizar todo el modelo.
+
+## 11.6 Kernels cuantizados
+
+El objetivo real será:
+
+```text
+peso Q4 + activación F32/F16 → acumulación F32
+```
+
+El kernel deberá:
+
+* leer bloques cuantizados;
+* extraer valores;
+* aplicar escalas;
+* multiplicar;
+* acumular;
+* evitar buffers intermedios.
+
+## 11.7 Política de cuantización por tensor
+
+No todos los tensores deberán cuantizarse igual.
+
+Inicialmente:
+
+* matrices grandes de atención: Q4 o Q8;
+* matrices del MLP: Q4 o Q8;
+* embeddings: Q8 o F16;
+* normalizaciones: F32 o F16;
+* bias: F32 o F16;
+* salida: Q8 o F16 según precisión.
+
+## 11.8 Herramienta de cuantización
+
+Debe existir:
+
+```bash
+ferrum-quantize \
+  --input model-f16.gguf \
+  --output model-q4.gguf \
+  --type q4_0
+```
+
+La herramienta deberá reportar:
+
+* tamaño original;
+* tamaño final;
+* ratio de compresión;
+* error medio;
+* error máximo;
+* error cuadrático;
+* tensores omitidos;
+* tiempo utilizado.
+
+## 11.9 Evaluación de calidad
+
+Para cada modelo cuantizado se medirán:
+
+* similitud de logits;
+* top-1 agreement;
+* KL divergence;
+* perplejidad en un corpus pequeño;
+* estabilidad de generación;
+* velocidad;
+* memoria.
+
+## 11.10 Criterio de aceptación
+
+* Round-trip F32 → Q8 → F32.
+* Round-trip F32 → Q4 → F32.
+* Error dentro de límites definidos.
+* Multiplicación directa con pesos cuantizados.
+* Modelo cuantizado capaz de generar texto.
+* Comparativa reproducible contra el modelo F32/F16.
+
+---
+
+# 12. Paso 6: arquitectura Transformer
+
+## 12.1 Arquitectura inicial
+
+Se implementará una arquitectura decoder-only tipo Llama.
+
+Cada modelo tendrá:
+
+1. embedding de tokens;
+2. N bloques Transformer;
+3. normalización final;
+4. proyección hacia el vocabulario.
+
+## 12.2 Bloque Transformer
+
+```text
+entrada
+   │
+   ├── residual ──────────────────────────────┐
+   │                                         │
+   ▼                                         │
+RMSNorm                                      │
+   │                                         │
+   ▼                                         │
+Self-Attention                               │
+   │                                         │
+   └──────────────── suma residual ◄─────────┘
+   │
+   ├── residual ──────────────────────────────┐
+   │                                         │
+   ▼                                         │
+RMSNorm                                      │
+   │                                         │
+   ▼                                         │
+SwiGLU MLP                                   │
+   │                                         │
+   └──────────────── suma residual ◄─────────┘
+   │
+   ▼
+salida
+```
+
+## 12.3 Atención
+
+La atención deberá implementar:
+
+```text
+Q = XWq
+K = XWk
+V = XWv
+
+scores = QKᵀ / √head_dim
+scores = causal_mask(scores)
+probabilities = softmax(scores)
+context = probabilities × V
+output = context × Wo
+```
+
+## 12.4 Multi-Head y Grouped Query Attention
+
+El sistema deberá soportar:
+
+* número de attention heads;
+* número de key-value heads;
+* repetición lógica de K/V cuando haya menos KV heads;
+* dimensiones por head.
+
+No se deberán duplicar físicamente K y V si puede evitarse mediante indexación.
+
+## 12.5 RoPE
+
+Rotary Positional Embeddings se aplicará a Q y K.
+
+La implementación deberá recibir:
+
+* posición;
+* frecuencia base;
+* dimensión rotatoria;
+* configuración de escalamiento;
+* longitud máxima.
+
+## 12.6 MLP con SwiGLU
+
+```text
+gate = SiLU(XW_gate)
+up   = XW_up
+hidden = gate ⊙ up
+output = hidden W_down
+```
+
+## 12.7 Forward pass
+
+```rust
+pub trait CausalLanguageModel: Send + Sync {
+    fn config(&self) -> &ModelConfig;
+
+    fn forward(
+        &self,
+        tokens: &TokenBatch,
+        positions: &PositionBatch,
+        cache: &mut dyn Cache,
+        workspace: &mut Workspace,
+    ) -> Result<Logits>;
+}
+```
+
+## 12.8 Validación del modelo
+
+Se deberá poder capturar y comparar:
+
+* embeddings;
+* salida de cada RMSNorm;
+* Q, K y V;
+* scores de atención;
+* salida de atención;
+* salida del MLP;
+* hidden state final;
+* logits.
+
+El soporte de una arquitectura nueva debe separar la conversión del modelo, la definición de su configuración y la construcción de su grafo o forward pass, enfoque utilizado también en la documentación de desarrollo de llama.cpp.
+
+## 12.9 Criterio de aceptación
+
+* Forward de una capa.
+* Forward de múltiples capas.
+* Logits comparables contra referencia.
+* Generación greedy idéntica durante una secuencia corta.
+* Soporte para batch 1.
+* Soporte para secuencias de diferentes longitudes en una etapa posterior.
+
+---
+
+# 13. Paso 7: tokenización
+
+## 13.1 Objetivo
+
+Convertir texto a IDs de tokens y los IDs nuevamente a bytes o texto.
+
+## 13.2 Componentes
+
+```rust
+pub trait Tokenizer: Send + Sync {
+    fn encode(
+        &self,
+        text: &str,
+        add_bos: bool,
+        add_eos: bool,
+    ) -> Result<Vec<TokenId>>;
+
+    fn decode(
+        &self,
+        tokens: &[TokenId],
+        skip_special: bool,
+    ) -> Result<String>;
+
+    fn decode_token(&self, token: TokenId) -> Result<Vec<u8>>;
+}
+```
+
+## 13.3 Primera implementación
+
+La primera implementación puede ser un tokenizer sencillo controlado por el propio proyecto para validar el motor.
+
+Después se implementará el tokenizer real del modelo:
+
+* vocabulario;
+* merges;
+* byte fallback;
+* normalización;
+* tokens especiales;
+* BOS;
+* EOS;
+* PAD;
+* UNKNOWN.
+
+## 13.4 Streaming de decodificación
+
+No se debe asumir que cada token corresponde a UTF-8 válido.
+
+El decoder de streaming mantendrá un buffer de bytes:
+
+```rust
+pub struct StreamingDecoder {
+    pending_bytes: Vec<u8>,
+}
+```
+
+Sólo emitirá texto cuando haya una secuencia UTF-8 completa o cuando la configuración permita reemplazos.
+
+## 13.5 Plantillas de chat
+
+Las plantillas deberán estar separadas del tokenizer.
+
+```rust
+pub trait ChatTemplate {
+    fn render(&self, messages: &[ChatMessage]) -> Result<String>;
+}
+```
+
+## 13.6 Pruebas
+
+* texto ASCII;
+* acentos;
+* emojis;
+* caracteres combinados;
+* bytes especiales;
+* cadenas vacías;
+* round-trip;
+* tokens desconocidos;
+* BOS/EOS;
+* streaming token por token.
+
+## 13.7 Criterio de aceptación
+
+La tokenización debe producir exactamente los mismos IDs que la referencia para un conjunto de pruebas fijo.
+
+---
+
+# 14. Paso 8: KV cache
+
+## 14.1 Objetivo
+
+Evitar recalcular K y V de todos los tokens anteriores durante cada paso de generación.
+
+## 14.2 Estructura conceptual
+
+```rust
+pub struct LayerKvCache {
+    pub keys: Tensor,
+    pub values: Tensor,
+    pub length: usize,
+    pub capacity: usize,
+}
+
+pub struct KvCache {
+    pub layers: Vec<LayerKvCache>,
+    pub sequence_id: SequenceId,
+}
+```
+
+## 14.3 Layout
+
+Debe definirse explícitamente:
+
+```text
+[layer, sequence, kv_head, position, head_dim]
+```
+
+o un layout equivalente optimizado para el backend.
+
+No se debe cambiar el layout sin benchmarks.
+
+## 14.4 Modos
+
+Se implementarán progresivamente:
+
+1. cache contigua por sesión;
+2. cache preasignada;
+3. cache paginada;
+4. prefix cache;
+5. cache compartida;
+6. sliding window;
+7. cuantización de cache.
+
+## 14.5 Cache contigua
+
+Adecuada para la primera versión:
+
+* sencilla;
+* rápida;
+* fácil de validar;
+* desperdicia memoria si se reserva el contexto máximo.
+
+## 14.6 Cache paginada
+
+Dividirá la memoria en bloques:
+
+```rust
+pub struct KvBlock {
+    pub id: BlockId,
+    pub keys: Tensor,
+    pub values: Tensor,
+    pub used: usize,
+}
+```
+
+El scheduler mantendrá una tabla:
+
+```text
+secuencia → lista de bloques físicos
+```
+
+Esto permitirá:
+
+* liberar sesiones parcialmente;
+* reducir fragmentación;
+* manejar longitudes variables;
+* compartir prefijos;
+* realizar batching continuo.
+
+## 14.7 Política de memoria
+
+Antes de aceptar una solicitud se estimará:
+
+* memoria de pesos;
+* cache actual;
+* cache solicitada;
+* workspace;
+* margen de seguridad.
+
+La solicitud deberá rechazarse antes de provocar un fallo de memoria.
+
+## 14.8 Criterio de aceptación
+
+* Generación con y sin cache produce logits equivalentes.
+* La longitud aumenta correctamente.
+* El cache se libera al terminar.
+* Cancelar una solicitud libera sus bloques.
+* No hay contaminación entre sesiones.
+* El motor detecta límites de contexto.
+
+---
+
+# 15. Paso 9: sampling
+
+## 15.1 Objetivo
+
+Seleccionar el siguiente token a partir de los logits.
+
+## 15.2 Estrategias
+
+Implementar en este orden:
+
+1. greedy;
+2. temperature;
+3. top-k;
+4. top-p;
+5. min-p;
+6. repetition penalty;
+7. frequency penalty;
+8. presence penalty;
+9. seed reproducible.
+
+## 15.3 Pipeline
+
+```text
+logits
+  ↓
+bloqueo de tokens inválidos
+  ↓
+penalización por repetición
+  ↓
+penalización de frecuencia/presencia
+  ↓
+temperatura
+  ↓
+top-k
+  ↓
+top-p
+  ↓
+normalización
+  ↓
+muestreo
+```
+
+## 15.4 Configuración
+
+```rust
+pub struct SamplingConfig {
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub repetition_window: usize,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    pub seed: u64,
+}
+```
+
+## 15.5 Estado
+
+```rust
+pub struct SamplerState {
+    pub rng: ChaChaRng,
+    pub generated_tokens: Vec<TokenId>,
+    pub token_counts: HashMap<TokenId, usize>,
+}
+```
+
+## 15.6 Criterios de parada
+
+* EOS;
+* stop tokens;
+* stop strings;
+* máximo de tokens;
+* cancelación;
+* timeout;
+* límite de contexto;
+* error del backend.
+
+Las stop strings deben manejar coincidencias que crucen el límite entre dos tokens.
+
+## 15.7 Criterio de aceptación
+
+* Greedy reproducible.
+* Sampling reproducible con seed.
+* Distribuciones verificables mediante pruebas estadísticas.
+* Stop sequences correctas.
+* Ausencia de NaN en probabilidades.
+* Manejo de logits infinitos o completamente inválidos.
+
+---
+
+# 16. Paso 10: kernels CPU
+
+## 16.1 Objetivo
+
+Optimizar las operaciones críticas para CPU sin sacrificar portabilidad.
+
+## 16.2 Capas de implementación
+
+```text
+Kernel portable escalar
+       ↓
+Kernel multihilo
+       ↓
+Kernel SIMD específico
+       ↓
+Selección dinámica
+```
+
+## 16.3 Detección de capacidades
+
+En x86-64 se detectarán:
+
+* SSE4.2;
+* AVX;
+* AVX2;
+* FMA;
+* F16C;
+* AVX-512 cuando esté disponible;
+* VNNI cuando resulte útil.
+
+En ARM:
+
+* NEON;
+* dot-product extensions;
+* FP16 cuando corresponda.
+
+## 16.4 Dispatcher
+
+```rust
+pub struct CpuFeatures {
+    pub avx2: bool,
+    pub avx512f: bool,
+    pub fma: bool,
+    pub f16c: bool,
+    pub neon: bool,
+}
+
+pub enum CpuKernelSet {
+    Scalar,
+    Avx2,
+    Avx512,
+    Neon,
+}
+```
+
+## 16.5 Paralelismo
+
+No se deberá crear un hilo por operación.
+
+Debe existir un thread pool persistente.
+
+El paralelismo podrá distribuirse por:
+
+* filas;
+* bloques;
+* heads;
+* capas, sólo cuando las dependencias lo permitan;
+* secuencias concurrentes.
+
+## 16.6 Afinidad y NUMA
+
+En etapas avanzadas:
+
+* afinidad de hilos;
+* ubicación NUMA;
+* replicación selectiva;
+* first-touch allocation;
+* partición de pesos.
+
+## 16.7 Tiling
+
+La multiplicación matricial deberá dividirse en tiles adecuados para:
+
+* caché L1;
+* caché L2;
+* registros SIMD;
+* tamaño del bloque cuantizado.
+
+## 16.8 Benchmarks
+
+Cada kernel se probará con:
+
+* shapes de prefill;
+* shapes de decode;
+* batch 1;
+* batches mayores;
+* F32;
+* F16;
+* Q8;
+* Q4;
+* tamaños alineados;
+* tamaños no alineados.
+
+## 16.9 Criterio de aceptación
+
+* Exactitud contra kernel escalar.
+* Selección automática correcta.
+* Ausencia de instrucciones incompatibles.
+* Escalamiento multihilo medido.
+* Reporte de throughput.
+* Benchmarks reproducibles.
+
+---
+
+# 17. Paso 11: kernels GPU
+
+## 17.1 Objetivo
+
+Ejecutar operaciones en GPU manteniendo los pesos residentes y reduciendo transferencias CPU-GPU.
+
+## 17.2 Primera plataforma
+
+La primera GPU soportada será NVIDIA mediante CUDA.
+
+No se intentará implementar simultáneamente CUDA, Vulkan y Metal.
+
+## 17.3 Arquitectura del backend
+
+```rust
+pub struct CudaBackend {
+    context: CudaContext,
+    streams: StreamPool,
+    allocator: CudaAllocator,
+    kernels: KernelRegistry,
+}
+```
+
+## 17.4 Operaciones iniciales
+
+1. transferencia H2D;
+2. transferencia D2H;
+3. suma;
+4. RMSNorm;
+5. SiLU;
+6. RoPE;
+7. matmul F32;
+8. matmul F16;
+9. atención;
+10. matmul cuantizado.
+
+## 17.5 Memoria
+
+El backend deberá administrar:
+
+* pesos persistentes;
+* KV cache;
+* workspace;
+* buffers temporales;
+* pinned host memory;
+* eventos;
+* streams.
+
+## 17.6 Estrategia de offloading
+
+Se soportarán:
+
+* todas las capas en CPU;
+* todas las capas en GPU;
+* primeras N capas en GPU;
+* últimas N capas en GPU;
+* embeddings en CPU o GPU;
+* LM head en CPU o GPU.
+
+## 17.7 Kernels fusionados
+
+Tras lograr corrección:
+
+* RMSNorm + proyección;
+* bias + activación;
+* QKV projection;
+* RoPE + escritura a cache;
+* softmax + atención;
+* dequant + matmul.
+
+## 17.8 Matmul en GPU
+
+El backend deberá comenzar con una implementación correcta y después estudiar:
+
+* shared memory;
+* coalesced access;
+* tiling;
+* warp-level operations;
+* Tensor Cores;
+* mixed precision;
+* instrucciones MMA.
+
+La documentación oficial de NVIDIA enfatiza el uso de tiling y memoria compartida para reducir accesos redundantes a memoria global en multiplicación matricial.
+
+## 17.9 Abstracción segura
+
+El código CUDA y FFI deberá encapsularse.
+
+```rust
+pub unsafe trait DeviceAllocation {
+    fn device_ptr(&self) -> DevicePtr;
+    fn byte_len(&self) -> usize;
+}
+```
+
+Las invariantes deberán documentarse:
+
+* contexto activo;
+* lifetime;
+* alineación;
+* sincronización;
+* ownership;
+* ausencia de uso después de liberar.
+
+## 17.10 Criterio de aceptación
+
+* Un modelo pequeño completamente en GPU.
+* Resultados comparables con CPU.
+* Sin transferencias por capa innecesarias.
+* Streaming correcto.
+* Recuperación clara ante OOM.
+* Perfilado con herramientas CUDA.
+* Benchmark CPU frente a GPU.
+
+---
+
+# 18. Paso 12: servidor concurrente
+
+## 18.1 Objetivo
+
+Exponer el motor mediante un servicio capaz de manejar múltiples solicitudes sin cargar nuevamente el modelo.
+
+## 18.2 Componentes
+
+```text
+HTTP listener
+    ↓
+validación
+    ↓
+admission control
+    ↓
+request queue
+    ↓
+scheduler
+    ↓
+inference workers
+    ↓
+stream de tokens
+```
+
+## 18.3 API inicial
+
+```text
+GET  /health
+GET  /ready
+GET  /metrics
+GET  /v1/models
+POST /v1/completions
+POST /v1/chat/completions
+POST /tokenize
+POST /detokenize
+```
+
+## 18.4 Estado compartido
+
+```rust
+pub struct ServerState {
+    pub engine: Arc<InferenceEngine>,
+    pub scheduler: SchedulerHandle,
+    pub model_registry: Arc<ModelRegistry>,
+    pub metrics: Arc<Metrics>,
+}
+```
+
+## 18.5 Solicitudes
+
+```rust
+pub struct GenerationRequest {
+    pub id: RequestId,
+    pub model: String,
+    pub prompt: Prompt,
+    pub max_tokens: usize,
+    pub sampling: SamplingConfig,
+    pub stream: bool,
+    pub stop: Vec<String>,
+}
+```
+
+## 18.6 Respuesta en streaming
+
+Server-Sent Events permitirá emitir:
+
+* inicio;
+* token;
+* fragmento de texto;
+* métricas;
+* motivo de finalización;
+* error.
+
+## 18.7 Scheduler
+
+El scheduler tendrá estas responsabilidades:
+
+* admitir o rechazar;
+* asignar sesión;
+* tokenizar;
+* ejecutar prefill;
+* insertar en decode batch;
+* seleccionar secuencias activas;
+* administrar KV cache;
+* liberar recursos;
+* aplicar cancelación;
+* gestionar prioridades.
+
+## 18.8 Continuous batching
+
+En lugar de esperar a que todas las secuencias terminen, el batch se reconstruirá continuamente.
+
+```text
+Iteración 1: A B C
+Iteración 2: A B C
+C termina
+Iteración 3: A B D
+B termina
+Iteración 4: A D E
+```
+
+## 18.9 Admission control
+
+Antes de aceptar:
+
+* validar tamaño del prompt;
+* estimar KV cache;
+* comprobar límites de concurrencia;
+* comprobar memoria disponible;
+* comprobar modelo;
+* comprobar parámetros de sampling;
+* aplicar límites por usuario o API key.
+
+## 18.10 Backpressure
+
+Cuando la cola esté llena:
+
+* rechazar con código apropiado;
+* no acumular solicitudes sin límite;
+* informar capacidad;
+* permitir timeout en cola.
+
+## 18.11 Cancelación
+
+Al desconectarse el cliente:
+
+* cancelar la solicitud;
+* retirarla del batch;
+* liberar KV cache;
+* detener canales;
+* actualizar métricas.
+
+## 18.12 Seguridad
+
+El servidor deberá incluir:
+
+* límite de body;
+* límite de prompt;
+* límite de tokens;
+* autenticación opcional;
+* rate limiting;
+* timeouts;
+* protección ante JSON malformado;
+* ocultamiento de rutas locales;
+* rechazo de nombres de modelo arbitrarios;
+* registro sin prompts por defecto;
+* configuración TLS mediante proxy o soporte directo.
+
+## 18.13 Criterio de aceptación
+
+* Una solicitud no streaming.
+* Una solicitud streaming.
+* Múltiples solicitudes concurrentes.
+* Cancelación.
+* Timeout.
+* Cola limitada.
+* KV cache aislada.
+* Modelo cargado una sola vez.
+* Pruebas de carga.
+* Métricas correctas.
+
+---
+
+# 19. Motor de generación
+
+## 19.1 Estados
+
+```rust
+pub enum GenerationPhase {
+    Queued,
+    Tokenizing,
+    Prefill,
+    Decoding,
+    Finished,
+    Cancelled,
+    Failed,
+}
+```
+
+## 19.2 Flujo
+
+```text
+Prompt
+  ↓
+Tokenizer
+  ↓
+Tokens de entrada
+  ↓
+Prefill
+  ↓
+Logits del último token
+  ↓
+Sampler
+  ↓
+Nuevo token
+  ↓
+Actualizar KV cache
+  ↓
+Decode
+  ↓
+Repetir hasta stop
+```
+
+## 19.3 Prefill fragmentado
+
+Prompts muy largos podrán procesarse por chunks para limitar memoria temporal.
+
+## 19.4 Workspace
+
+```rust
+pub struct Workspace {
+    pub hidden: Tensor,
+    pub normalized: Tensor,
+    pub q: Tensor,
+    pub k: Tensor,
+    pub v: Tensor,
+    pub attention_output: Tensor,
+    pub mlp_gate: Tensor,
+    pub mlp_up: Tensor,
+    pub logits: Tensor,
+}
+```
+
+El workspace será reutilizado.
+
+## 19.5 Métricas por solicitud
+
+* tokens de prompt;
+* tokens generados;
+* tiempo en cola;
+* tiempo de tokenización;
+* tiempo de prefill;
+* tiempo al primer token;
+* tiempo de decode;
+* tokens por segundo;
+* motivo de finalización.
+
+---
+
+# 20. Manejo de errores
+
+## 20.1 Jerarquía
+
+```rust
+pub enum FerrumError {
+    Io(IoError),
+    InvalidFormat(FormatError),
+    InvalidTensor(TensorError),
+    UnsupportedDType(DType),
+    UnsupportedArchitecture(String),
+    ShapeMismatch(ShapeError),
+    Quantization(QuantizationError),
+    Backend(BackendError),
+    OutOfMemory(MemoryError),
+    Tokenizer(TokenizerError),
+    Generation(GenerationError),
+    Cancelled,
+    Timeout,
+}
+```
+
+## 20.2 Reglas
+
+* No utilizar `unwrap()` en rutas de producción.
+* No ocultar errores CUDA.
+* No convertir todos los errores en strings.
+* Conservar contexto y origen.
+* No exponer rutas internas en respuestas HTTP.
+* Clasificar errores recuperables y no recuperables.
+* Marcar el servidor como no listo si el backend queda inconsistente.
+
+---
+
+# 21. Configuración
+
+## 21.1 Configuración del motor
+
+```rust
+pub struct EngineConfig {
+    pub model_path: PathBuf,
+    pub device: DeviceConfig,
+    pub context_size: usize,
+    pub max_batch_size: usize,
+    pub max_concurrent_sequences: usize,
+    pub cpu_threads: usize,
+    pub mmap: bool,
+    pub mlock: bool,
+    pub kv_cache_dtype: DType,
+    pub gpu_layers: usize,
+}
+```
+
+## 21.2 Fuentes
+
+Prioridad:
+
+1. argumentos CLI;
+2. variables de entorno;
+3. archivo TOML;
+4. valores por defecto.
+
+## 21.3 Validación
+
+La configuración deberá validarse completamente antes de cargar el modelo.
+
+---
+
+# 22. Pruebas
+
+## 22.1 Pruebas unitarias
+
+Para:
+
+* shapes;
+* strides;
+* offsets;
+* cuantización;
+* desquantización;
+* kernels escalares;
+* sampling;
+* tokenización;
+* lectura del formato.
+
+## 22.2 Pruebas de propiedades
+
+Utilizar entradas generadas para verificar:
+
+* reshape conserva número de elementos;
+* cuantización no produce valores fuera del rango;
+* softmax suma aproximadamente uno;
+* vistas nunca exceden el storage;
+* serializar y leer conserva metadatos.
+
+## 22.3 Golden tests
+
+Guardar salidas esperadas de:
+
+* tokenización;
+* tensores intermedios;
+* logits;
+* tokens generados;
+* archivos de modelos pequeños.
+
+## 22.4 Pruebas diferenciales
+
+Comparar contra:
+
+* implementación Python mínima;
+* PyTorch;
+* llama.cpp cuando se utilice un modelo compatible.
+
+## 22.5 Fuzzing
+
+Aplicar fuzzing a:
+
+* parser de archivos;
+* metadatos;
+* dimensiones;
+* tokenizer;
+* API JSON;
+* stop sequences.
+
+## 22.6 Pruebas de concurrencia
+
+* múltiples sesiones;
+* cancelación simultánea;
+* desconexión;
+* liberación de cache;
+* cola saturada;
+* shutdown ordenado.
+
+## 22.7 Pruebas de rendimiento
+
+Separar:
+
+* microbenchmarks;
+* kernel benchmarks;
+* model benchmarks;
+* server benchmarks;
+* pruebas de memoria;
+* pruebas de latencia.
+
+---
+
+# 23. Benchmarks principales
+
+## 23.1 Carga
+
+* segundos de carga;
+* pico de RAM;
+* páginas mapeadas;
+* tiempo hasta readiness.
+
+## 23.2 Prefill
+
+* tokens por segundo;
+* tiempo total;
+* variación por longitud;
+* uso de memoria.
+
+## 23.3 Decode
+
+* tokens por segundo por secuencia;
+* tokens por segundo agregados;
+* latencia por token;
+* batch 1 frente a múltiples secuencias.
+
+## 23.4 Servidor
+
+* requests por segundo;
+* latencia p50;
+* p95;
+* p99;
+* tiempo al primer token;
+* sesiones simultáneas;
+* tasa de errores;
+* saturación.
+
+## 23.5 Cuantización
+
+* tamaño;
+* velocidad;
+* precisión;
+* perplejidad;
+* consumo de RAM;
+* consumo de VRAM.
+
+---
+
+# 24. Observabilidad
+
+## 24.1 Logs
+
+Logs estructurados con:
+
+* request ID;
+* sequence ID;
+* modelo;
+* fase;
+* backend;
+* duración;
+* errores.
+
+No registrar prompts ni respuestas por defecto.
+
+## 24.2 Métricas
+
+```text
+ferrum_requests_total
+ferrum_requests_active
+ferrum_queue_length
+ferrum_prefill_tokens_total
+ferrum_decode_tokens_total
+ferrum_time_to_first_token_seconds
+ferrum_decode_seconds
+ferrum_kv_cache_bytes
+ferrum_model_bytes
+ferrum_cpu_threads_active
+ferrum_gpu_memory_bytes
+ferrum_errors_total
+```
+
+## 24.3 Trazas
+
+Spans:
+
+* request;
+* tokenization;
+* queue;
+* prefill;
+* layer;
+* attention;
+* MLP;
+* sampling;
+* streaming.
+
+Las trazas por capa deberán poder desactivarse por su costo.
+
+---
+
+# 25. Seguridad y robustez
+
+## 25.1 Archivos de modelos no confiables
+
+Un archivo puede intentar provocar:
+
+* overflow;
+* asignaciones enormes;
+* offsets fuera de rango;
+* shapes inválidos;
+* nombres excesivos;
+* metadatos recursivos;
+* cantidades absurdas de tensores.
+
+El parser deberá tratar todos los archivos como datos no confiables.
+
+## 25.2 Uso de `unsafe`
+
+Reglas:
+
+* `unsafe` sólo en módulos de bajo nivel;
+* documentar invariantes;
+* wrappers seguros;
+* pruebas específicas;
+* revisión obligatoria;
+* evitar propagar punteros crudos a capas superiores.
+
+## 25.3 Denegación de servicio
+
+Limitar:
+
+* tamaño del prompt;
+* tamaño del body;
+* tokens máximos;
+* stop strings;
+* concurrencia;
+* cola;
+* duración;
+* memoria por sesión.
+
+---
+
+# 26. Plan de trabajo por fases
+
+## Fase 0: definición y base del proyecto
+
+### Objetivos
+
+* workspace;
+* CI;
+* convenciones;
+* errores;
+* logging;
+* benchmarks;
+* documentación.
+
+### Entregables
+
+* repositorio compilable;
+* pruebas automáticas;
+* formato de código;
+* lint;
+* matriz de plataformas;
+* ADR iniciales.
+
+### Criterio de salida
+
+`cargo test`, `cargo clippy` y `cargo fmt` pasan en CI.
+
+---
+
+## Fase 1: tensor escalar F32
+
+### Objetivos
+
+* tensor CPU;
+* shape;
+* strides;
+* vistas;
+* arena;
+* operaciones elementales;
+* matmul escalar.
+
+### Entregables
+
+* `ferrum-tensor`;
+* `ferrum-kernels-cpu` escalar;
+* pruebas diferenciales.
+
+### Criterio de salida
+
+Todas las operaciones coinciden con la referencia dentro de tolerancia.
+
+---
+
+## Fase 2: modelo mínimo propio
+
+### Objetivos
+
+* formato sencillo;
+* loader;
+* embedding;
+* una capa Transformer;
+* forward F32;
+* tokenizer pequeño.
+
+### Entregables
+
+* modelo diminuto generado para pruebas;
+* inferencia end-to-end;
+* logits reproducibles.
+
+### Criterio de salida
+
+El motor genera tokens coherentes con la implementación Python de referencia.
+
+---
+
+## Fase 3: arquitectura Llama completa
+
+### Objetivos
+
+* múltiples capas;
+* RMSNorm;
+* RoPE;
+* GQA;
+* SwiGLU;
+* causal attention;
+* LM head.
+
+### Entregables
+
+* carga de modelo pequeño real;
+* comparación capa por capa;
+* generación greedy.
+
+### Criterio de salida
+
+Generación greedy idéntica o numéricamente equivalente durante una secuencia de validación.
+
+---
+
+## Fase 4: KV cache
+
+### Objetivos
+
+* cache por capa;
+* prefill;
+* decode;
+* contexto;
+* liberación.
+
+### Entregables
+
+* generación incremental;
+* benchmark con y sin cache.
+
+### Criterio de salida
+
+Los logits coinciden y decode evita recalcular el contexto completo.
+
+---
+
+## Fase 5: sampling y tokenizer real
+
+### Objetivos
+
+* tokenizer compatible;
+* streaming decoder;
+* temperature;
+* top-k;
+* top-p;
+* penalizaciones;
+* stops.
+
+### Entregables
+
+* CLI interactiva;
+* generación configurable.
+
+### Criterio de salida
+
+Tokenización compatible y sampling reproducible.
+
+---
+
+## Fase 6: formato GGUF
+
+### Objetivos
+
+* parser GGUF;
+* metadatos;
+* tensor table;
+* `mmap`;
+* carga de F32/F16.
+
+### Entregables
+
+* `ferrum inspect`;
+* carga de modelos compatibles.
+
+### Criterio de salida
+
+El motor lee e inspecciona modelos GGUF y carga todos los pesos requeridos.
+
+---
+
+## Fase 7: cuantización Q8
+
+### Objetivos
+
+* formato Q8;
+* cuantizador;
+* desquantizador;
+* kernel Q8 × F32.
+
+### Entregables
+
+* herramienta de cuantización;
+* modelo Q8 ejecutable;
+* reporte de calidad.
+
+### Criterio de salida
+
+Reducción de memoria con degradación medida y aceptable.
+
+---
+
+## Fase 8: cuantización Q4
+
+### Objetivos
+
+* empaquetado de cuatro bits;
+* kernel Q4;
+* optimización por bloques;
+* política de tensores.
+
+### Entregables
+
+* modelo Q4 ejecutable;
+* comparativa F16/Q8/Q4.
+
+### Criterio de salida
+
+Inferencia completa sin desquantizar el modelo entero.
+
+---
+
+## Fase 9: CPU multihilo
+
+### Objetivos
+
+* thread pool;
+* partición;
+* tiling;
+* balance de carga.
+
+### Entregables
+
+* kernels paralelos;
+* benchmarks por número de hilos.
+
+### Criterio de salida
+
+Escalamiento medible sin degradar el caso de un hilo.
+
+---
+
+## Fase 10: SIMD
+
+### Objetivos
+
+* AVX2;
+* FMA;
+* NEON;
+* dispatcher;
+* kernels cuantizados vectorizados.
+
+### Entregables
+
+* rutas SIMD;
+* detección dinámica;
+* fallback escalar.
+
+### Criterio de salida
+
+Resultados equivalentes y mejora demostrable en hardware compatible.
+
+---
+
+## Fase 11: servidor inicial
+
+### Objetivos
+
+* Axum;
+* API;
+* streaming;
+* un modelo;
+* una cola;
+* una sesión activa.
+
+### Entregables
+
+* servidor HTTP;
+* cliente de prueba;
+* métricas.
+
+### Criterio de salida
+
+Generación remota estable sin recargar el modelo.
+
+---
+
+## Fase 12: concurrencia y batching
+
+### Objetivos
+
+* sesiones;
+* scheduler;
+* batch dinámico;
+* cancelación;
+* admission control.
+
+### Entregables
+
+* múltiples solicitudes;
+* continuous batching;
+* pruebas de carga.
+
+### Criterio de salida
+
+Concurrencia estable, recursos aislados y liberación correcta.
+
+---
+
+## Fase 13: KV cache paginada
+
+### Objetivos
+
+* block allocator;
+* page table;
+* liberación;
+* prefix cache;
+* sliding window.
+
+### Entregables
+
+* cache paginada;
+* métricas de fragmentación;
+* pruebas de presión.
+
+### Criterio de salida
+
+Mayor utilización de memoria con múltiples secuencias variables.
+
+---
+
+## Fase 14: backend CUDA
+
+### Objetivos
+
+* contexto;
+* memoria;
+* transfers;
+* operaciones elementales;
+* matmul;
+* modelo completo.
+
+### Entregables
+
+* backend GPU;
+* modelo residente;
+* benchmark.
+
+### Criterio de salida
+
+Resultados equivalentes y aceleración demostrada.
+
+---
+
+## Fase 15: kernels GPU cuantizados
+
+### Objetivos
+
+* Q8;
+* Q4;
+* fusión;
+* atención optimizada;
+* mixed precision.
+
+### Entregables
+
+* modelo cuantizado en GPU;
+* profiling;
+* reducción de VRAM.
+
+### Criterio de salida
+
+Inferencia cuantizada end-to-end en GPU sin desquantización global.
+
+---
+
+## Fase 16: endurecimiento productivo
+
+### Objetivos
+
+* autenticación;
+* límites;
+* TLS;
+* shutdown;
+* recuperación;
+* fuzzing;
+* paquetes;
+* Docker.
+
+### Entregables
+
+* imagen de contenedor;
+* documentación operativa;
+* runbooks;
+* pruebas de carga prolongadas.
+
+### Criterio de salida
+
+Servicio estable, observable, reproducible y desplegable.
+
+---
+
+# 27. Orden recomendado de implementación
+
+El orden crítico será:
+
+```text
+Tensor F32
+   ↓
+Operaciones escalares
+   ↓
+Transformer mínimo
+   ↓
+Modelo pequeño
+   ↓
+Tokenización
+   ↓
+Generación greedy
+   ↓
+KV cache
+   ↓
+Modelo Llama real
+   ↓
+Formato GGUF
+   ↓
+Q8
+   ↓
+Q4
+   ↓
+CPU multihilo
+   ↓
+SIMD
+   ↓
+Servidor
+   ↓
+Scheduler
+   ↓
+Cache paginada
+   ↓
+CUDA
+   ↓
+Kernels cuantizados GPU
+```
+
+No conviene comenzar por CUDA, el servidor o GGUF completo antes de tener un forward pass F32 correcto.
+
+---
+
+# 28. Primera arquitectura funcional mínima
+
+La primera versión demostrable deberá limitarse a:
+
+* CPU;
+* F32;
+* batch 1;
+* modelo diminuto;
+* vocabulario pequeño;
+* contexto corto;
+* greedy sampling;
+* KV cache contigua;
+* CLI;
+* sin HTTP;
+* sin cuantización;
+* sin SIMD.
+
+Comando esperado:
+
+```bash
+cargo run --release --bin ferrum-cli -- \
+  run \
+  --model ./models/tiny.ferrum \
+  --prompt "La inteligencia artificial"
+```
+
+Salida:
+
+```text
+Modelo cargado: tiny-transformer
+Parámetros: 25.4 M
+Backend: CPU scalar
+Prompt tokens: 4
+
+La inteligencia artificial puede utilizarse...
+```
+
+---
+
+# 29. Primera versión útil
+
+La primera versión útil deberá incluir:
+
+* modelo Llama pequeño;
+* GGUF;
+* F16;
+* Q8;
+* Q4;
+* CPU multihilo;
+* AVX2;
+* tokenizer compatible;
+* KV cache;
+* sampling;
+* servidor HTTP;
+* streaming;
+* múltiples sesiones limitadas;
+* métricas.
+
+---
+
+# 30. Definición de terminado
+
+El motor podrá considerarse funcional cuando cumpla todo lo siguiente:
+
+1. Carga un modelo real desde disco.
+2. Valida metadatos y pesos.
+3. Ejecuta el forward pass completo.
+4. Produce logits comparables con una referencia.
+5. Tokeniza y detokeniza correctamente.
+6. Genera texto token por token.
+7. Mantiene KV cache.
+8. Ejecuta pesos F16, Q8 y Q4.
+9. Utiliza kernels CPU optimizados.
+10. Maneja varias solicitudes.
+11. Emite respuestas por streaming.
+12. Controla memoria y contexto.
+13. Expone métricas.
+14. Tiene pruebas diferenciales.
+15. No desquantiza completamente el modelo para inferencia.
+16. No carga el modelo por cada solicitud.
+17. Libera recursos al cancelar.
+18. Puede ejecutarse mediante CLI y servidor.
+19. Posee benchmarks reproducibles.
+20. Puede agregar una nueva arquitectura sin reescribir el runtime completo.
+
+---
+
+# 31. Riesgos técnicos principales
+
+## Riesgo 1: intentar optimizar antes de validar
+
+Mitigación: mantener kernels escalares como referencia.
+
+## Riesgo 2: incompatibilidad de layouts
+
+Mitigación: documentar shape y strides de cada operación.
+
+## Riesgo 3: degradación silenciosa por cuantización
+
+Mitigación: comparar logits, perplejidad y generaciones.
+
+## Riesgo 4: demasiadas asignaciones
+
+Mitigación: arenas, pools y workspaces reutilizables.
+
+## Riesgo 5: KV cache excesiva
+
+Mitigación: estimación previa, paginación y límites.
+
+## Riesgo 6: servidor concurrente inestable
+
+Mitigación: cola limitada, admission control y cancelación estructurada.
+
+## Riesgo 7: deuda excesiva de `unsafe`
+
+Mitigación: encapsulación, invariantes y pruebas.
+
+## Riesgo 8: querer soportar demasiados modelos
+
+Mitigación: una arquitectura inicial con compatibilidad estricta.
+
+## Riesgo 9: kernels GPU lentos
+
+Mitigación: primero corrección, después profiling y optimización guiada por mediciones.
+
+## Riesgo 10: mezclar lógica de modelo y dispositivo
+
+Mitigación: traits claros para backend, storage y operaciones.
+
+---
+
+# 32. Decisiones arquitectónicas iniciales
+
+## Decisión 1
+
+Rust estable como lenguaje principal.
+
+## Decisión 2
+
+Workspace con crates desacoplados.
+
+## Decisión 3
+
+CPU escalar como backend de referencia.
+
+## Decisión 4
+
+Arquitectura Llama como primer modelo real.
+
+## Decisión 5
+
+GGUF como formato de compatibilidad inicial, con representación interna independiente.
+
+## Decisión 6
+
+F32 antes de F16 y cuantización.
+
+## Decisión 7
+
+Q8 antes de Q4.
+
+## Decisión 8
+
+KV cache contigua antes de cache paginada.
+
+## Decisión 9
+
+CUDA como primera plataforma GPU.
+
+## Decisión 10
+
+Axum y Tokio únicamente en la capa de servicio, no dentro del runtime matemático.
+
+---
+
+# 33. Resultado final esperado
+
+La arquitectura final deberá permitir una ejecución similar a:
+
+```rust
+let engine = EngineBuilder::new()
+    .model("./models/model-q4.gguf")
+    .device(DeviceConfig::Cuda {
+        gpu_layers: 24,
+    })
+    .context_size(4096)
+    .max_sequences(16)
+    .build()?;
+
+let request = GenerationRequest::builder()
+    .prompt("Explica qué es una red neuronal")
+    .max_tokens(200)
+    .temperature(0.7)
+    .top_p(0.9)
+    .build()?;
+
+let mut stream = engine.generate(request).await?;
+
+while let Some(event) = stream.next().await {
+    print!("{}", event?.text);
+}
+```
+
+Y mediante servidor:
+
+```bash
+ferrum-server \
+  --model ./models/model-q4.gguf \
+  --device cuda \
+  --gpu-layers 24 \
+  --context-size 4096 \
+  --max-sequences 16 \
+  --host 0.0.0.0 \
+  --port 5253
+```
+
+La meta no será simplemente “ejecutar un LLM en Rust”. La meta será construir una plataforma propia en la que cada etapa —archivo, tensor, kernel, Transformer, cache, sampling y servidor— sea controlada, medible, sustituible y optimizable.
+
+El criterio rector del proyecto será:
+
+> Primero hacerlo correcto. Después hacerlo medible. Finalmente hacerlo rápido.
