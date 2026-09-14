@@ -1,0 +1,16 @@
+.git
+.github
+.codex
+.agents
+target
+**/target
+tmp
+*.log
+*.tmp
+.env
+.env.*
+Dockerfile
+compose.yaml
+docker-compose*.yml
+docs
+tools

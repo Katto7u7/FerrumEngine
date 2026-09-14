@@ -1,0 +1,18 @@
+[package]
+name = "ferrum-bench"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+ferrum-format = { path = "../ferrum-format" }
+ferrum-generation = { path = "../ferrum-generation" }
+ferrum-kernels-cuda = { path = "../ferrum-kernels-cuda" }
+ferrum-model = { path = "../ferrum-model" }
+ferrum-quant = { path = "../ferrum-quant" }
+ferrum-tensor = { path = "../ferrum-tensor" }
+ferrum-tokenizer = { path = "../ferrum-tokenizer" }
+
+[lints]
+workspace = true

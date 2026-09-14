@@ -1,6 +1,9 @@
 use crate::{Layout, Shape, Strides, TensorError, TensorResult};
 use ferrum_core::{DType, Device};
-use ferrum_kernels_cpu::{add_f32, matmul_f32, mul_f32, rms_norm_f32, softmax_rows_f32};
+use ferrum_kernels_cpu::{
+    add_f32, matmul_f32_auto, matmul_f32_parallel, mul_f32, rms_norm_f32, softmax_rows_f32,
+    SimdBackend, ThreadPoolConfig,
+};
 
 #[derive(Debug, Clone)]
 pub struct Tensor {
@@ -163,6 +166,44 @@ impl Tensor {
     }
 
     pub fn matmul(&self, rhs: &Self) -> TensorResult<Self> {
+        self.matmul_with_threads(rhs, ThreadPoolConfig::new(1))
+    }
+
+    pub fn matmul_simd(&self, rhs: &Self) -> TensorResult<(Self, SimdBackend)> {
+        let (rows, inner, cols) = self.matmul_dims(rhs)?;
+        let mut out = Self::zeros(Shape::new([rows, cols])?);
+        let backend = matmul_f32_auto(
+            self.as_slice(),
+            rhs.as_slice(),
+            out.as_mut_slice(),
+            rows,
+            inner,
+            cols,
+        )?;
+
+        Ok((out, backend))
+    }
+
+    pub fn matmul_parallel(&self, rhs: &Self, thread_count: usize) -> TensorResult<Self> {
+        self.matmul_with_threads(rhs, ThreadPoolConfig::new(thread_count))
+    }
+
+    pub fn matmul_with_threads(&self, rhs: &Self, config: ThreadPoolConfig) -> TensorResult<Self> {
+        let (rows, inner, cols) = self.matmul_dims(rhs)?;
+        let mut out = Self::zeros(Shape::new([rows, cols])?);
+        matmul_f32_parallel(
+            self.as_slice(),
+            rhs.as_slice(),
+            out.as_mut_slice(),
+            rows,
+            inner,
+            cols,
+            config,
+        )?;
+        Ok(out)
+    }
+
+    fn matmul_dims(&self, rhs: &Self) -> TensorResult<(usize, usize, usize)> {
         ensure_rank(&self.shape, 2)?;
         ensure_rank(&rhs.shape, 2)?;
         ensure_contiguous(self)?;
@@ -180,16 +221,7 @@ impl Tensor {
             });
         }
 
-        let mut out = Self::zeros(Shape::new([rows, cols])?);
-        matmul_f32(
-            self.as_slice(),
-            rhs.as_slice(),
-            out.as_mut_slice(),
-            rows,
-            inner,
-            cols,
-        )?;
-        Ok(out)
+        Ok((rows, inner, cols))
     }
 
     pub fn softmax_last_dim(&self) -> TensorResult<Self> {
@@ -466,6 +498,48 @@ mod tests {
 
         assert_eq!(out.shape().dims(), &[2, 2]);
         assert_close(out.as_slice(), &[58.0, 64.0, 139.0, 154.0]);
+    }
+
+    #[test]
+    fn matmul_parallel_matches_scalar() {
+        let lhs = Tensor::from_vec(
+            Shape::new([7, 5]).unwrap(),
+            (0..35).map(|index| index as f32 * 0.1 - 1.0).collect(),
+        )
+        .unwrap();
+        let rhs = Tensor::from_vec(
+            Shape::new([5, 4]).unwrap(),
+            (0..20).map(|index| index as f32 * -0.2 + 0.5).collect(),
+        )
+        .unwrap();
+
+        let scalar = lhs.matmul(&rhs).unwrap();
+        let parallel = lhs.matmul_parallel(&rhs, 3).unwrap();
+
+        assert_close(parallel.as_slice(), scalar.as_slice());
+    }
+
+    #[test]
+    fn matmul_simd_matches_scalar() {
+        let lhs = Tensor::from_vec(
+            Shape::new([5, 17]).unwrap(),
+            (0..85).map(|index| index as f32 * 0.03 - 0.7).collect(),
+        )
+        .unwrap();
+        let rhs = Tensor::from_vec(
+            Shape::new([17, 6]).unwrap(),
+            (0..102).map(|index| index as f32 * -0.02 + 0.4).collect(),
+        )
+        .unwrap();
+
+        let scalar = lhs.matmul(&rhs).unwrap();
+        let (simd, backend) = lhs.matmul_simd(&rhs).unwrap();
+
+        assert!(matches!(
+            backend,
+            SimdBackend::Scalar | SimdBackend::Avx2Fma
+        ));
+        assert_close(simd.as_slice(), scalar.as_slice());
     }
 
     #[test]

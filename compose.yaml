@@ -1,0 +1,23 @@
+services:
+  ferrum-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ferrum-server:local
+    environment:
+      FERRUM_MODEL_PATH: /models/tiny_v1.ferrum
+      FERRUM_HOST: 0.0.0.0
+      FERRUM_PORT: 5253
+      FERRUM_MAX_ACTIVE_SEQUENCES: 1
+      FERRUM_QUEUE_CAPACITY: 1
+    ports:
+      - "5253:5253"
+    volumes:
+      - ./tests/fixtures:/models:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

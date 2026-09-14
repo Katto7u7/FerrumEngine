@@ -1,0 +1,16 @@
+[package]
+name = "ferrum-model"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+ferrum-format = { path = "../ferrum-format" }
+ferrum-kernels-cpu = { path = "../ferrum-kernels-cpu" }
+ferrum-quant = { path = "../ferrum-quant" }
+ferrum-tensor = { path = "../ferrum-tensor" }
+ferrum-tokenizer = { path = "../ferrum-tokenizer" }
+
+[lints]
+workspace = true

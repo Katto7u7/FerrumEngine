@@ -1,8 +1,18 @@
 [workspace]
 members = [
+    "crates/ferrum-bench",
+    "crates/ferrum-cli",
     "crates/ferrum-core",
+    "crates/ferrum-format",
+    "crates/ferrum-generation",
+    "crates/ferrum-kernels-cuda",
     "crates/ferrum-kernels-cpu",
+    "crates/ferrum-model",
+    "crates/ferrum-quant",
+    "crates/ferrum-scheduler",
+    "crates/ferrum-server",
     "crates/ferrum-tensor",
+    "crates/ferrum-tokenizer",
 ]
 resolver = "2"
 

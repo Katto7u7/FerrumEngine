@@ -1,0 +1,10 @@
+/target/
+/access.txt
+.env
+.env.*
+*.pem
+*.key
+/models/
+*.gguf
+*.safetensors
+*.bin

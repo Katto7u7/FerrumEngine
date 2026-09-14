@@ -1,0 +1,361 @@
+Plan proximo 2026-09-11
+Proyecto: Ferrum / rust_llm
+
+Objetivo general
+----------------
+Convertir el runtime en una plataforma capaz de ejecutar modelos grandes con
+recursos bajos combinando cuantizacion, lectura file-backed, streaming por capas,
+indices aproximados de candidatos, caches selectivos y validacion real contra
+modelos GGUF.
+
+La meta practica no es maxima velocidad al inicio. La meta es que modelos de
+27B, 50B o mas puedan arrancar y generar de forma funcional en equipos con poca
+RAM, aceptando mayor latencia por uso intensivo de SSD.
+
+
+Estado actual
+-------------
+Ya existe una base funcional para el enfoque low-cost:
+
+- Qwen35 se puede inspeccionar desde GGUF.
+- Qwen35 tiene embeddings file-backed por filas.
+- Qwen35 puede proyectar contra output.weight por chunks.
+- qwen35-forward ejecuta prefijos de capas sobre el modelo real.
+- qwen35-generate permite decode greedy experimental.
+- El lm_head puede reducir E/S con candidate tokens, bootstrap candidates e
+  indices aproximados.
+- qwen35-lm-index construye indices Q8 compactos.
+- qwen35-index-validate valida recuperacion top-1/top-k contra logits exactos.
+- qwen35-index-sweep genera matrices CSV de perfiles.
+- qwen35-index-select elige el perfil mas barato que cumple calidad minima.
+- Algunos lineales Qwen35 ya ejecutan directo sobre bytes GGUF cuantizados por
+  chunks, sin expandir todo el tensor a F32.
+
+
+Problema que falta resolver
+---------------------------
+Las piezas existen, pero aun no forman un modo de ejecucion global. Falta una
+politica de memoria que controle todo el runtime:
+
+- Que tensores viven residentes.
+- Que tensores se leen por chunks.
+- Que pesos se cargan solo durante una capa.
+- Que bloques se cachean.
+- Cuando se liberan pesos.
+- Como limitar RAM con un presupuesto explicito.
+- Como degradar de forma controlada sin destruir demasiada calidad.
+
+
+Nueva implementacion futura: modo Streaming LLM
+-----------------------------------------------
+El modo streaming debe cargar en memoria solo lo que se usa realmente en ese
+momento, dejando el resto en disco. Esto permite correr modelos enormes con poca
+RAM. Sera mas lento, pero funcional si el almacenamiento es razonable.
+
+Flags objetivo:
+
+--memory-mode resident|lazy|streaming
+--memory-budget-mb N
+--tensor-cache-mb N
+--layer-window N
+--kv-cache-mode f32|q8|q4|disk
+--candidate-profile PATH
+--candidate-index PATH
+--index-candidates N
+--streaming-prefetch 0|1
+
+
+Fase 1: Politica de memoria
+---------------------------
+Implementar una capa central de configuracion de memoria.
+
+Entregables:
+
+- Nuevo tipo MemoryMode: resident, lazy, streaming.
+- Nuevo tipo MemoryBudget con limite total, limite de cache de tensores y limite
+  de KV cache.
+- Validacion de flags desde CLI.
+- Reporte claro al iniciar generacion:
+  - modo de memoria
+  - presupuesto
+  - cache asignado
+  - estrategia de pesos
+  - estrategia de KV
+
+Criterio de exito:
+
+- qwen35-generate debe aceptar los flags aunque inicialmente algunos usen la
+  ruta actual.
+- El reporte debe dejar claro que se esta ejecutando en modo low-cost.
+
+
+Fase 2: Backend unificado de tensores
+-------------------------------------
+Formalizar una abstraccion unica para pesos residentes y file-backed.
+
+Entregables:
+
+- TensorStorage:
+  - Resident
+  - FileBacked
+  - Mmap futuro
+  - Chunked
+  - QuantizedChunked
+- API comun para leer filas, rangos y chunks.
+- Metricas por tensor:
+  - bytes leidos desde disco
+  - bytes residentes
+  - bytes temporales decodificados
+  - numero de lecturas
+- Reemplazar rutas especiales donde ya sea seguro.
+
+Criterio de exito:
+
+- Embeddings, lineales Qwen35 y lm_head deben usar la misma interfaz conceptual.
+- La salida debe poder explicar cuanto costo cada tensor.
+
+
+Fase 3: Streaming real por capas
+--------------------------------
+Ejecutar el modelo cargando solo una ventana pequena de capas.
+
+Flujo objetivo:
+
+1. Mantener hidden activations en RAM.
+2. Cargar pesos de la capa N desde GGUF.
+3. Ejecutar capa N.
+4. Liberar buffers grandes de la capa N.
+5. Avanzar a capa N+1.
+
+Entregables:
+
+- --layer-window N para controlar cuantas capas pueden estar calientes.
+- Liberacion explicita de buffers temporales grandes.
+- Contadores de RAM estimada antes y despues de cada capa.
+- Compatibilidad con Qwen35 hybrid layers y full-attention layers.
+
+Criterio de exito:
+
+- Ejecutar mas capas Qwen35 sin aumentar RAM proporcionalmente al numero de
+  capas.
+- Mantener el pico de memoria dominado por hidden, caches, chunks y una ventana
+  pequena de pesos.
+
+
+Fase 4: Cache inteligente de bloques
+------------------------------------
+Agregar cache LRU para evitar releer bloques calientes desde SSD.
+
+Entregables:
+
+- TensorBlockCache con limite en MB.
+- Cache por clave:
+  - tensor name
+  - offset
+  - row range
+  - quantization
+- Politicas:
+  - no-cache
+  - lru
+  - pin-small
+- Reporte de hits/misses.
+
+Candidatos de cache:
+
+- Filas de token_embd usadas con frecuencia.
+- Filas candidatas de output.weight.
+- Chunks de lineales de capas cercanas.
+- Pesos pequenos de normas.
+
+Criterio de exito:
+
+- Repetir generacion de varios tokens no debe releer todo lo ya cacheado.
+- El limite de cache debe respetarse.
+
+
+Fase 5: KV cache ultra-low
+--------------------------
+Reducir el costo del KV cache para contextos largos.
+
+Entregables:
+
+- KV cache paginado por bloques.
+- KV cache Q8.
+- KV cache Q4 experimental.
+- Offload opcional de paginas KV frias a disco.
+- Metricas:
+  - bytes KV residentes
+  - bytes KV en disco
+  - paginas activas
+  - paginas evictadas
+
+Criterio de exito:
+
+- Contextos mas largos deben crecer de forma controlada.
+- Debe existir una opcion extrema aunque sea mas lenta.
+
+
+Fase 6: Integrar qwen35-index-select al generador
+-------------------------------------------------
+Convertir el selector en parte del flujo de generacion real.
+
+Entregables:
+
+- Nuevo flag --candidate-profile PATH.
+- Formato de perfil seleccionado derivado del CSV.
+- qwen35-generate debe poder usar:
+  - candidate_index_path
+  - index_candidates
+  - feature_count
+  - quantization
+  - calidad observada
+- Fallback claro si el perfil no cubre el prompt/modelo actual.
+
+Criterio de exito:
+
+- Despues de correr sweep + select, se debe poder generar sin copiar parametros
+  manualmente.
+
+
+Fase 7: Suite de prompts y validacion de calidad
+------------------------------------------------
+Dejar de ajustar con un solo prompt. Crear una suite pequena pero diversa.
+
+Entregables:
+
+- Archivo de prompts smoke.
+- Archivo de prompts adversariales.
+- Archivo de prompts largos.
+- Comando recomendado:
+  qwen35-index-sweep --prompt-file ...
+- Reporte:
+  - top1_rate
+  - recovered_exact_top_count_avg
+  - bytes estimados por token
+  - RAM residente de indice
+  - perfil recomendado
+
+Criterio de exito:
+
+- Los defaults low-cost deben salir de una matriz reproducible, no de una sola
+  prueba.
+
+
+Fase 8: Validacion contra runtime independiente
+-----------------------------------------------
+Capturar logits de referencia desde un runtime externo confiable.
+
+Entregables:
+
+- Script o documento para generar logits de referencia con llama.cpp u otro
+  backend compatible.
+- Importacion de CSV de logits por token.
+- Comparacion por capa/prefijo cuando sea posible.
+- Tolerancias separadas para:
+  - F32/F16
+  - Q8
+  - Q4/K-quants
+
+Criterio de exito:
+
+- qwen35-forward y qwen35-generate deben poder demostrar que sus logits son
+  correctos dentro de tolerancia.
+
+
+Fase 9: Runtime Qwen35 formal
+-----------------------------
+Pasar de comandos experimentales a runtime usable.
+
+Entregables:
+
+- Integrar Qwen35 al dispatcher general.
+- Manejar nextn:
+  - ignorarlo explicitamente si es seguro para decode base, o
+  - implementarlo si el modelo lo requiere para calidad completa.
+- Tokenizer usable para prompt/texto.
+- Sampling basico:
+  - greedy
+  - temperature
+  - top-k
+  - top-p
+- Salida de texto limpia.
+
+Criterio de exito:
+
+- Un usuario debe poder correr un Qwen35 GGUF con un comando principal, no solo
+  comandos de diagnostico.
+
+
+Fase 10: Perfil +50B extremo
+----------------------------
+Probar el enfoque en un modelo mayor.
+
+Configuracion objetivo:
+
+--memory-mode streaming
+--memory-budget-mb 512
+--tensor-cache-mb 128
+--kv-cache-mode q8
+--candidate-profile target\perfil-low-cost.fprofile
+
+Metricas obligatorias:
+
+- RAM pico.
+- Bytes leidos por token.
+- Tokens por segundo.
+- Tiempo de primer token.
+- Calidad top-1/top-k contra referencia.
+- Tamano del indice.
+- Numero de lecturas de disco.
+
+Criterio de exito:
+
+- El modelo debe generar al menos algunos tokens de forma funcional sin exceder
+  el presupuesto de RAM definido.
+
+
+Riesgos tecnicos
+----------------
+- El modo streaming dependera mucho de la velocidad del SSD.
+- Modelos +50B pueden ser funcionales pero muy lentos.
+- KV cache puede dominar RAM en contextos largos.
+- Indices demasiado agresivos pueden perder calidad si no se validan con una
+  suite de prompts.
+- Algunas arquitecturas necesitan kernels y adaptadores especificos; no existe
+  soporte universal automatico para cualquier GGUF.
+
+
+Prioridad recomendada inmediata
+-------------------------------
+1. Integrar qwen35-index-select con qwen35-generate mediante --candidate-profile.
+2. Crear formato .fprofile para guardar perfiles low-cost.
+3. Agregar MemoryMode y flags de presupuesto.
+4. Medir RAM/bytes por token en qwen35-generate.
+5. Implementar primera version de streaming por capas.
+6. Agregar cache LRU de bloques.
+7. Empezar KV Q8.
+
+
+Definicion de listo para la siguiente version usable
+----------------------------------------------------
+La proxima version debe permitir este flujo:
+
+1. Crear indices candidatos.
+2. Correr sweep sobre una suite de prompts.
+3. Seleccionar perfil barato con qwen35-index-select.
+4. Generar usando ese perfil.
+5. Ejecutar con --memory-mode streaming y limite de RAM.
+6. Reportar costo real de RAM, E/S y velocidad.
+
+Comando ideal futuro:
+
+cargo run --release -p ferrum-cli -- run ^
+  --model models\modelo-grande.gguf ^
+  --memory-mode streaming ^
+  --memory-budget-mb 512 ^
+  --tensor-cache-mb 128 ^
+  --kv-cache-mode q8 ^
+  --candidate-profile target\perfil-low-cost.fprofile ^
+  --prompt "hello" ^
+  --max-new-tokens 32
+
